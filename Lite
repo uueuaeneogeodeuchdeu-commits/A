@@ -1,0 +1,1895 @@
+local source=[========[local function createSharedSettings(memory,instanceId)
+    local previous=memory.SetSailLiteV4Sync
+    if type(previous)=="table"and type(previous.stop)=="function"then pcall(previous.stop)end
+    local http=game:GetService("HttpService")
+    local player=game:GetService("Players").LocalPlayer
+    local root="\078\084\084 HUB/Set Sail Lite V4"
+    local folder=root.."/Slots/"
+    local revisionPath=root.."/Revision.txt"
+    local actor=tostring(instanceId or player.UserId):gsub("[^%w_%-]",""):sub(1,64)
+    assert(actor~="","인스턴스 ID가 비어 있습니다")
+    local author=memory["\078\084\084SharedSettingsWriter"]
+    if type(author)~="string"then author=http:GenerateGUID(false);memory["\078\084\084SharedSettingsWriter"]=author end
+    local ownPrefix=folder.."slot-"..actor
+    local state={status="starting",actor=actor,bindings=0,loading=false,filesRead=0,filesTotal=0,reads=0,parses=0,writes=0,mode="fixed_slots",path=root}
+    local manager={state=state}
+    local cells,own,cache,paths,shadow,defaults={},{},{},{},{},{}
+    local intents={}
+    local settings
+    local stopped,busy,dirty,requested=false,false,false,false
+    local clock,sequence,lastScan,nextPoll=0,0,-math.huge,0
+    local lastRevision
+    local sync
+    local function newer(a,b)
+        return not b or a[2]>b[2]or a[2]==b[2]and a[3]>b[3]
+    end
+    local function merge(target,incoming)
+        for key,cell in pairs(incoming)do
+            clock=math.max(clock,cell[2])
+            if newer(cell,target[key])then target[key]={cell[1],cell[2],cell[3]}end
+        end
+    end
+    local function change(key,value)
+        local now=os.time()*1000
+        pcall(function()now=DateTime.now().UnixTimestampMillis end)
+        clock=math.max(clock+1,now)
+        local cell={value,clock,author}
+        own[key]=cell
+        if newer(cell,cells[key])then cells[key]=cell end
+        shadow[key]=value;dirty=true
+    end
+    local function capture()
+        if not settings then return end
+        for key in pairs(defaults)do
+            local value=settings[key]
+            if type(value)=="table"then value=value[1]else value=nil end
+            if type(value)=="boolean"and value~=shadow[key]then
+                change(key,value)
+            end
+        end
+    end
+    local function apply()
+        for key,value in pairs(defaults)do
+            local cell=cells[key]
+            if cell then value=cell[1]end
+            if type(settings[key])~="table"then settings[key]={value}else settings[key][1]=value end
+            shadow[key]=value
+        end
+    end
+    local function validate(raw,expectedActor)
+        assert(type(raw)=="string"and#raw<=32768,"공유 설정 파일 크기 오류")
+        state.parses=state.parses+1
+        local doc=http:JSONDecode(raw)
+        assert(type(doc)=="table"and doc.format=="set-sail-lite-4"and doc.actor==expectedActor,"공유 설정 파일 형식 오류")
+        assert(type(doc.seq)=="number"and doc.seq>=1 and doc.seq%1==0 and doc.seq<1e15,"공유 설정 순서 오류")
+        assert(type(doc.cells)=="table"and type(doc.count)=="number","공유 설정 항목 오류")
+        local count=0
+        for key,cell in pairs(doc.cells)do
+            assert(defaults[key]~=nil and type(cell)=="table"and type(cell[1])=="boolean","공유 설정 값 오류")
+            assert(type(cell[2])=="number"and cell[2]==cell[2]and cell[2]>=0 and cell[2]<1e16,"공유 설정 시간 오류")
+            assert(type(cell[3])=="string"and#cell[3]<=128,"공유 설정 작성자 오류")
+            count=count+1
+        end
+        assert(count==doc.count,"공유 설정 항목 수 오류")
+        return doc
+    end
+    local function readDocument(filename,expectedActor)
+        state.reads=state.reads+1
+        local ok,raw=pcall(readfile,filename)
+        local remembered=cache[filename]
+        if not ok then return remembered and remembered.doc end
+        if remembered and(remembered.raw==raw or remembered.bad==raw)then return remembered.doc end
+        local parsed,doc=pcall(validate,raw,expectedActor)
+        if parsed then cache[filename]={raw=raw,doc=doc};return doc end
+        if remembered then remembered.bad=raw else cache[filename]={bad=raw}end
+        state.recovered=(state.recovered or 0)+1
+        return remembered and remembered.doc
+    end
+    local function discover()
+        state.stage="공유 슬롯 확인"
+        local listed=listfiles(folder)
+        assert(type(listed)=="table","공유 슬롯 목록을 읽을 수 없습니다")
+        local result,seen={},{}
+        for _,filename in ipairs(listed)do
+            local normalized=tostring(filename):gsub("\\","/")
+            local id=normalized:match("/slot%-([%w_%-]+)%.[01]%.json$")
+            if id and not seen[normalized]then
+                seen[normalized]=true
+                result[#result+1]={path=normalized,actor=id}
+            end
+        end
+        table.sort(result,function(a,b)return a.path<b.path end)
+        paths=result;state.filesTotal=#paths
+    end
+    local function scan(force)
+        local revisionOK,revision=pcall(function()if isfile(revisionPath)then return readfile(revisionPath)end end)
+        if not force and revisionOK and revision==lastRevision and os.clock()-lastScan<10 then return end
+        discover()
+        state.stage="공유 설정 읽기";state.filesRead=0
+        local valid=0
+        local sliceAt=os.clock()
+        for index,entry in ipairs(paths)do
+            if stopped then return end
+            local doc=readDocument(entry.path,entry.actor)
+            if doc then
+                valid=valid+1
+                merge(cells,doc.cells)
+                if entry.actor==actor then
+                    sequence=math.max(sequence,doc.seq)
+                    merge(own,doc.cells)
+                end
+            end
+            state.filesRead=index
+            if os.clock()-sliceAt>=0.002 then task.wait();sliceAt=os.clock()end
+        end
+        assert(#paths==0 or valid>0,"공유 설정 파일을 읽을 수 없습니다")
+        lastRevision=revisionOK and revision or nil;lastScan=os.clock()
+    end
+    local function persist()
+        if not dirty then return end
+        sequence=sequence+1
+        local count=0
+        for _ in pairs(own)do count=count+1 end
+        local doc={format="set-sail-lite-4",actor=actor,seq=sequence,count=count,cells=own}
+        local raw=http:JSONEncode(doc)
+        assert(#raw<=32768,"공유 설정 저장 크기 초과")
+        local filename=ownPrefix.."."..tostring(sequence%2)..".json"
+        writefile(filename,raw)
+        local verified=readfile(filename)
+        assert(verified==raw,"공유 설정 저장 확인 실패")
+        cache[filename]={raw=raw,doc=validate(raw,actor)}
+        pcall(writefile,revisionPath,actor..":"..author..":"..tostring(sequence)..":"..tostring(clock))
+        state.writes=state.writes+1;state.lastWrite=os.time();dirty=false
+    end
+    sync=function(force)
+        if stopped or state.suspended or not settings then return false end
+        capture()
+        if busy then requested=true;return false end
+        busy=true
+        local ok,message=pcall(function()
+            scan(force==true)
+            if stopped then return end
+            capture()
+            for key,value in pairs(intents)do
+                local cell=cells[key]
+                local current=defaults[key]
+                if cell then current=cell[1]end
+                if current~=value then change(key,value)end
+                settings[key][1]=value;shadow[key]=value;intents[key]=nil
+            end
+            persist()
+            apply()
+        end)
+        busy=false
+        if stopped then return false end
+        if ok then state.status="ready";state.lastError=nil;state.lastSync=os.time()
+        else state.status="retrying";state.lastError=tostring(message)end
+        if requested then
+            requested=false
+            task.defer(function()if not stopped then sync(false)end end)
+        end
+        return ok
+    end
+    function manager.load(value)
+        if type(value)~="table"or stopped then return false end
+        if settings then return sync(true)end
+        settings=value
+        for key,entry in pairs(value)do
+            if type(key)=="string"and type(entry)=="table"and type(entry[1])=="boolean"then defaults[key]=entry[1];shadow[key]=entry[1]end
+        end
+        state.loading=true;state.loadStartedAt=os.clock();state.stage="파일 기능 확인"
+        for _,name in ipairs({"isfile","readfile","writefile","isfolder","makefolder","listfiles"})do
+            local api=({isfile=isfile,readfile=readfile,writefile=writefile,isfolder=isfolder,makefolder=makefolder,listfiles=listfiles})[name]
+            if type(api)~="function"then
+                state.loading=false;state.status="unsupported";state.lastError="실행기의 파일 API가 필요합니다: "..name
+                return false
+            end
+        end
+        local ok,message=pcall(function()
+            state.stage="새 설정 폴더 준비"
+            for _,name in ipairs({"\078\084\084 HUB",root,folder})do if not isfolder(name)then makefolder(name)end end
+            local result=sync(true)
+            assert(result,state.lastError or"공유 설정 읽기 실패")
+        end)
+        state.loading=false
+        if stopped then return false end
+        if not ok then state.status="retrying";state.lastError=tostring(message)end
+        if not state.running then
+            state.running=true
+            task.spawn(function()
+                task.wait(math.random()*0.4)
+                while not stopped do
+                    task.wait(0.8)
+                    if not stopped then sync(false)end
+                end
+            end)
+        end
+        return ok
+    end
+    function manager.save(value)
+        if stopped or value~=settings or state.loading then return false end
+        return sync(true)
+    end
+    function manager.setMany(values)
+        if stopped or not settings or state.loading or type(values)~="table"then return false end
+        for key,value in pairs(values)do if defaults[key]==nil or type(value)~="boolean"then return false end end
+        for key,value in pairs(values)do intents[key]=value end
+        return sync(true)
+    end
+    function manager.set(key,value)
+        if type(key)~="string"then return false end
+        return manager.setMany({[key]=value})
+    end
+    function manager.stop()
+        if stopped then return end
+        stopped=true;state.status="stopped";state.loading=false;state.running=false
+    end
+    manager.sync=sync
+    state.stop=manager.stop
+    memory.SetSailLiteV4Sync=state
+    return manager
+end
+
+local function createSetSailRelay(storage,writeCache,cachePath,carry)
+    if storage["\078\084\084KeylessRelay"] and type(storage["\078\084\084KeylessRelay"].stop)=="function"then pcall(storage["\078\084\084KeylessRelay"].stop)end
+    for _,key in ipairs({"\078\084\084RelayState","\078\084\084RelayTestState"})do
+        local previous=storage[key]
+        if type(previous)=="table"and type(previous.stop)=="function"then pcall(previous.stop)end
+    end
+    local relay={rows={},connected=false,status="starting",protocol=0,lastError=nil,counts={},revision=0}
+    storage["\078\084\084KeylessRelay"]=relay
+    local places={[1]=4520749081,[2]=6381829480,[3]=15759515082}
+    local names={"skhdgs","Boss-KL","Set-Sail","Depth-King","Serpent","Island-Race","Karen-Ship"}
+    local aliases={}
+    for _,name in ipairs(names)do aliases[name:lower()]=name end
+    aliases["seaking-hydra"]="skhdgs";aliases["boss"]="Boss-KL"
+    local http=game:GetService("HttpService")
+    local teleport=game:GetService("TeleportService")
+    local player=game:GetService("Players").LocalPlayer
+    local api=WebSocket or websocket or(syn and syn.websocket)
+    local nativeQueue=queue_on_teleport or queueonteleport or(syn and syn.queue_on_teleport)
+    local running,connecting=true,false
+    local socket,links=nil,{}
+    local generation,connectAt,nextConnect,retry,lastMessage,lastPing=0,0,0,1,0,0
+    local offset,collectorSeen=0,0
+    local queued=false
+    function relay.kind(value)
+        if type(value)~="string"then return nil end
+        return aliases[value:lower():match("^%s*(.-)%s*$")]
+    end
+    function relay.isJob(value)
+        if type(value)~="string"then return false end
+        local a,b,c,d,e=value:match("^(%x+)%-(%x+)%-(%x+)%-(%x+)%-(%x+)$")
+        return a and#a==8 and#b==4 and#c==4 and#d==4 and#e==12
+    end
+    function relay.decodeJob(value)
+        if type(value)~="string"then return nil end
+        value=value:match("^%s*(.-)%s*$")
+        if relay.isJob(value)then return value:lower()end
+        if value:sub(1,4)~="\078\084\084_"then return nil end
+        local raw=value:sub(5)
+        if #raw>256 or raw:find("[^A-Za-z0-9+/=]")then return nil end
+        local alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        local acc,bits,bytes=0,0,{}
+        for index=1,#raw do
+            local char=raw:sub(index,index)
+            if char~="="then
+                local digit=alphabet:find(char,1,true)
+                if not digit then return nil end
+                acc=acc*64+digit-1;bits=bits+6
+                if bits>=8 then bits=bits-8;bytes[#bytes+1]=math.floor(acc/2^bits);acc=acc%2^bits end
+            end
+        end
+        if #bytes~=36 then return nil end
+        for _,key in ipairs({"char","string"})do
+            local out={}
+            for index,byte in ipairs(bytes)do out[index]=string.char(bit32.bxor(byte,key:byte((index-1)%#key+1)))end
+            local job=table.concat(out)
+            if relay.isJob(job)then return job:lower()end
+        end
+    end
+    function relay.online()
+        return running and relay.connected and relay.protocol==2 and collectorSeen>0 and os.time()+offset-collectorSeen<90
+    end
+    function relay.list(kind)
+        kind=relay.kind(kind)
+        local output={}
+        if not kind then return output end
+        for _,row in ipairs(relay.rows)do
+            if row.kind==kind and row.expiresAt>os.time()+offset and row.boss~="DEMO ONLY"then
+                local title=row.boss
+                if kind=="Serpent"and places[row.sea]then title="Sea "..row.sea.." : "..title end
+                output[#output+1]={title,row.jobId,kind=row.kind,sea=row.sea,expiresAt=row.expiresAt}
+            end
+        end
+        return output
+    end
+    function relay.queue()
+        if queued then return true end
+        if type(nativeQueue)~="function"or not writeCache()then relay.queueStatus="unsupported";return false end
+        local text="local ok,s=pcall(readfile,"..string.format("%q",cachePath)..");if ok then local f=loadstring(s);if f then f()end end"
+        local prefix=type(carry)=="function"and carry()or""
+        text=prefix..text
+        local ok=pcall(nativeQueue,text)
+        if ok then queued=true;relay.queueStatus="ready"else relay.queueStatus="error"end
+        return ok
+    end
+    function relay.join(value,kind)
+        if relay.manualServerTransfer and relay.manualServerTransfer.expiresAt>DateTime.now().UnixTimestampMillis then return false,"manual_server_transfer"end
+        local job=relay.decodeJob(value)
+        if not job then return false,"invalid_job"end
+        if not relay.queue()then return false,"autoexec_unavailable"end
+        relay.lastTeleport={jobId=job,kind=kind,placeId=game.PlaceId}
+        local ok,message=pcall(function()teleport:TeleportToPlaceInstance(game.PlaceId,job,player)end)
+        if not ok then relay.lastError=tostring(message)end
+        return ok,message
+    end
+    function relay.teleport(place,job,who)
+        if place~=game.PlaceId or who~=player then return false,"wrong_target"end
+        return relay.join(job)
+    end
+    local function literal(rows)
+        local text={"return {"}
+        for _,row in ipairs(rows)do text[#text+1]="{"..string.format("%q",row[1])..","..string.format("%q",row[2]).."},"end
+        text[#text+1]="}"
+        return table.concat(text)
+    end
+    function relay.response(url)
+        if type(url)~="string"then return nil end
+        local host,path=url:match("^https?://([^/]+)(/[^?]*)")
+        if not host or host:lower()~="api.\110\116\116sv.online"then return nil end
+        if path=="/api/datasever-v1"then
+            local name=url:match("[?&]name=([^&]+)")or""
+            name=name:gsub("%+"," "):gsub("%%(%x%x)",function(value)return string.char(tonumber(value,16))end)
+            return literal(relay.list(name))
+        end
+        return "return {}"
+    end
+    function relay.httpGet(url,...)
+        local response=relay.response(url)
+        if response~=nil then return response end
+        return game:HttpGet(url,...)
+    end
+    local function close()
+        generation=generation+1
+        for _,link in ipairs(links)do pcall(function()link:Disconnect()end)end
+        table.clear(links)
+        if socket then pcall(function()socket:Close()end)end
+        socket=nil;relay.connected=false;connecting=false
+    end
+    function relay.stop()
+        running=false;close()
+        relay.rows={};relay.status="stopped"
+    end
+    local function disconnected(reason)
+        close();relay.rows={};relay.lastError=tostring(reason);relay.status="reconnecting";relay.revision=relay.revision+1
+        nextConnect=os.clock()+retry+math.random();retry=math.min(retry*2,30)
+    end
+    local function receive(raw)
+        if type(raw)~="string"then return end
+        lastMessage=os.clock()
+        if raw=="pong"then return end
+        local ok,data=pcall(function()return http:JSONDecode(raw)end)
+        if not ok or type(data)~="table"then return end
+        if type(data.serverTime)=="number"then offset=data.serverTime-os.time()end
+        if type(data.collectorSeenAt)=="number"then collectorSeen=data.collectorSeenAt end
+        if type(data.protocol)=="number"then relay.protocol=data.protocol end
+        if data.type=="snapshot"and type(data.rows)=="table"then
+            local rows={}
+            for index,row in ipairs(data.rows)do
+                if index>300 then break end
+                if type(row)=="table"and relay.kind(row.kind)and relay.isJob(row.jobId)and type(row.boss)=="string"and type(row.expiresAt)=="number"and(row.sea==0 and row.placeId==0 or places[row.sea]and places[row.sea]==row.placeId)then
+                    rows[#rows+1]={kind=relay.kind(row.kind),jobId=row.jobId:lower(),boss=row.boss:gsub("`",""):gsub("[%c]"," "):sub(1,100),sea=row.sea,placeId=row.placeId,players=row.players,maxPlayers=row.maxPlayers,expiresAt=row.expiresAt}
+                end
+            end
+            relay.rows=rows;relay.revision=relay.revision+1
+        end
+    end
+    local function connect()
+        connecting=true;connectAt=os.clock();generation=generation+1
+        local current=generation
+        task.spawn(function()
+            local ok,value=pcall(api.connect,"wss://\110\116\116-relay.hikitii4.workers.dev/ws")
+            if not running or current~=generation then if ok and value then pcall(function()value:Close()end)end;return end
+            if not ok or not value then disconnected("WebSocket connection failed");return end
+            socket=value;connecting=false;relay.connected=true;retry=1;lastMessage=os.clock();lastPing=os.clock();relay.lastError=nil
+            local bound=pcall(function()
+                links[#links+1]=socket.OnMessage:Connect(function(raw)if running and current==generation then receive(raw)end end)
+                links[#links+1]=socket.OnClose:Connect(function()if running and current==generation then disconnected("connection closed")end end)
+                socket:Send("snapshot")
+            end)
+            if not bound then disconnected("WebSocket events unavailable")end
+        end)
+    end
+    if not api or type(api.connect)~="function"then relay.status="unsupported";relay.lastError="WebSocket.connect unsupported";return relay end
+    task.spawn(function()
+        while running do
+            local clock=os.clock()
+            if connecting and clock-connectAt>15 then disconnected("connection timeout")end
+            if not connecting and not relay.connected and clock>=nextConnect then connect()end
+            if relay.connected then
+                if clock-lastMessage>75 then disconnected("relay timeout")
+                elseif clock-lastPing>=25 then lastPing=clock;if not pcall(function()socket:Send("ping")end)then disconnected("ping failed")end end
+            end
+            relay.status=relay.online()and"ready"or relay.connected and(relay.protocol~=2 and"upgrade_required"or"collector_offline")or"reconnecting"
+            local counts={}
+            for _,name in ipairs(names)do counts[name]=0 end
+            for _,row in ipairs(relay.rows)do if row.expiresAt>os.time()+offset then counts[row.kind]=counts[row.kind]+1 end end
+            relay.counts=counts
+            task.wait(1)
+        end
+    end)
+    return relay
+end
+
+
+local function createSetSailHop(context)
+    local state={attempt=nil,attemptAt=0,nextCheck=0,nextJoin=0,retryAt={},stopped=false}
+    local links={}
+    local player=context.player
+    local service=game:GetService("TeleportService")
+    local visits=context.visits
+    local function bossKey(value)
+        return type(value)=="string"and value:lower():gsub("[^%w]","")or""
+    end
+    local targets={seadragon=true,thirdseadragon=true,thirdseaeldritchcrab=true}
+    local ownSea=({[4520749081]=1,[6381829480]=2,[15759515082]=3})[game.PlaceId]
+    function state.reset()
+        state.attempt=nil
+        state.nextCheck=0
+    end
+    function state.stop()
+        state.stopped=true
+        for _,link in ipairs(links)do link:Disconnect()end
+        table.clear(links)
+    end
+    if service.TeleportInitFailed then
+        links[#links+1]=service.TeleportInitFailed:Connect(function(who,result,message,place)
+            if who==player and state.attempt and(place==nil or place==game.PlaceId)then
+                state.retryAt[state.attempt]=os.clock()+20
+                state.attempt=nil;state.nextJoin=os.clock()+1;state.nextCheck=state.nextJoin
+            end
+        end)
+    end
+    function state.tick(now)
+        if state.stopped or not context.enabled()then state.reset();return end
+        if state.attempt and now-state.attemptAt<12 then context.status("서버 이동 응답 대기");return end
+        if state.attempt then state.retryAt[state.attempt]=now+20;state.attempt=nil end
+        if now<state.nextCheck then return end
+        state.nextCheck=now+1
+        local relay=context.relay
+        if not relay.online()then
+            context.status(relay.status=="unsupported"and"서버 목록 WebSocket API 필요"or"서버 목록 연결 중")
+            return
+        end
+        local count=0
+        local candidate
+        local kind=context.kind and context.kind()or"Set-Sail"
+        local label=context.label and context.label()or"Set Sail"
+        for _,row in ipairs(relay.list(kind))do
+            local sea=tonumber(row.sea)
+            local matches
+            if context.matches then matches=context.matches(row[1])else matches=targets[bossKey(row[1])]end
+            if matches and(not sea or sea==0 or sea==ownSea)then
+                local job=relay.decodeJob(row[2])
+                if job and job~=tostring(game.JobId):lower()then
+                    count=count+1
+                    local seen=visits[job]
+                    if not candidate and(not seen or os.time()-seen>=300)and(not state.retryAt[job]or now>=state.retryAt[job])then candidate=job end
+                end
+            end
+        end
+        context.status(label.." 서버 탐색 · "..tostring(count).."개")
+        if not candidate or now<state.nextJoin then return end
+        if not context.enabled()or context.hasBoss()then return end
+        state.attempt=candidate;state.attemptAt=now;state.nextJoin=now+1;state.retryAt[candidate]=now+20
+        local ok,reason=relay.join(candidate,kind)
+        if not ok then
+            state.attempt=nil
+            context.status(reason=="autoexec_unavailable"and"서버 이동 후 자동실행 API 필요"or"서버 이동 실패 · 재시도")
+        else context.status(label.." 보스 서버로 이동 중")end
+        for job,deadline in pairs(state.retryAt)do if deadline<now-60 then state.retryAt[job]=nil end end
+    end
+    return state
+end
+
+local function createSetSailStart(player,allowed)
+    local state={busy=false,nextClick=0,attempts=0,stopped=false}
+    local function button()
+        local gui=player:FindFirstChildOfClass("PlayerGui")
+        local loading=gui and gui:FindFirstChild("LoadingGUI")
+        if not loading or loading.Enabled==false then return end
+        local play=loading:FindFirstChild("Play")
+        if not play or not(play:IsA("TextButton")or play:IsA("ImageButton"))then return end
+        local ancestor=play
+        while ancestor and ancestor~=loading do
+            if ancestor:IsA("GuiObject")and ancestor.Visible==false then return end
+            ancestor=ancestor.Parent
+        end
+        if play.Visible==false then return end
+        return play
+    end
+    state.button=button
+    local function fallback(play)
+        for _,name in ipairs({"MouseButton1Click","Activated","MouseButton1Down"})do
+            local event=play[name]
+            if type(getconnections)=="function"then
+                local ok,links=pcall(getconnections,event)
+                if ok and type(links)=="table"and#links>0 then
+                    local called=false
+                    for _,link in ipairs(links)do
+                        if link.Enabled~=false and type(link.Function)=="function"then
+                            local done=pcall(link.Function)
+                            called=called or done
+                        end
+                    end
+                    if called then return true end
+                end
+            end
+        end
+        if type(firesignal)=="function"then return pcall(firesignal,play.MouseButton1Click)end
+        return false
+    end
+    function state.tick(now)
+        local play=button()
+        if not play then return false end
+        if state.stopped or not allowed()then return true end
+        if state.busy or now<state.nextClick then return true end
+        state.busy=true;state.nextClick=now+0.75;state.attempts=state.attempts+1
+        state.thread=task.spawn(function()
+            local ok,reason=pcall(function()
+                if state.stopped or not allowed()or play~=button()then return end
+                if state.attempts%3==0 and fallback(play)then return end
+                local selection=game:GetService("GuiService")
+                local virtual=game:GetService("VirtualInputManager")
+                state.selection=selection;state.previous=selection.SelectedObject
+                state.play=play;selection.SelectedObject=play
+                state.virtual=virtual;state.keyDown=true
+                virtual:SendKeyEvent(true,Enum.KeyCode.Return,false,game)
+                task.wait()
+                virtual:SendKeyEvent(false,Enum.KeyCode.Return,false,game)
+                state.keyDown=false
+                if selection.SelectedObject==play then selection.SelectedObject=state.previous end
+            end)
+            if not ok then
+                state.lastError=tostring(reason)
+                if not state.stopped and allowed()then pcall(fallback,play)end
+            end
+            if state.keyDown and state.virtual then pcall(function()state.virtual:SendKeyEvent(false,Enum.KeyCode.Return,false,game)end);state.keyDown=false end
+            if state.selection and state.selection.SelectedObject==play then state.selection.SelectedObject=state.previous end
+            state.busy=false;state.thread=nil
+        end)
+        return true
+    end
+    function state.stop()
+        state.stopped=true
+        if state.thread and type(task.cancel)=="function"then pcall(task.cancel,state.thread)end
+        if state.keyDown and state.virtual then pcall(function()state.virtual:SendKeyEvent(false,Enum.KeyCode.Return,false,game)end)end
+        if state.selection and state.selection.SelectedObject==state.play then state.selection.SelectedObject=state.previous end
+        state.busy=false
+    end
+    return state
+end
+
+local function createSetSailAntiIdle(player,input)
+    local now=os.clock()
+    local interval=60+(tonumber(player.UserId)or 0)%17
+    local state={status="armed",attempts=0,sent=0,events=0,busy=false,stopped=false,nextWake=now+8+(tonumber(player.UserId)or 0)%5,lastInput=-math.huge,lastAttempt=-math.huge}
+    local links={}
+    local function connect(signal,fn)
+        local ok,link=pcall(function()return signal:Connect(fn)end)
+        if ok and link then links[#links+1]=link;return true end
+        return false
+    end
+    local function release()
+        if not state.release then return true end
+        local ok,message=pcall(state.release)
+        if ok then state.release=nil else state.lastError=tostring(message)end
+        return ok
+    end
+    local function keyInput()
+        local virtual=game:GetService("VirtualInputManager")
+        local key=Enum.KeyCode.F15
+        virtual:SendKeyEvent(true,key,false,game)
+        state.release=function()virtual:SendKeyEvent(false,key,false,game)end
+        task.wait()
+        assert(release(),"가상 키 입력 해제 실패")
+        return"VirtualInputManager"
+    end
+    local function mouseInput()
+        local virtual=game:GetService("VirtualUser")
+        local world=game:GetService("Workspace")
+        local camera=world.CurrentCamera
+        local point=Vector2.new(0,0)
+        local frame=camera and camera.CFrame or CFrame.new()
+        virtual:CaptureController()
+        virtual:Button2Down(point,frame)
+        state.release=function()virtual:Button2Up(point,frame)end
+        task.wait()
+        assert(release(),"가상 마우스 입력 해제 실패")
+        return"VirtualUser"
+    end
+    local function cancel()
+        if state.thread and type(task.cancel)=="function"then pcall(task.cancel,state.thread)end
+        state.thread=nil;state.busy=false
+        release()
+    end
+    local function pulse(force)
+        local at=os.clock()
+        if state.stopped or state.busy or at-state.lastAttempt<10 then return false end
+        if not force and at-state.lastInput<interval then state.nextWake=at+interval;return false end
+        if not release()then state.status="unsupported";state.nextWake=at+interval;return false end
+        state.lastAttempt=at;state.nextWake=at+interval;state.busy=true;state.attempts=state.attempts+1
+        state.thread=task.spawn(function()
+            local first,second=keyInput,mouseInput
+            if state.preferMouse then first,second=mouseInput,keyInput end
+            local ok,method=pcall(first)
+            if not ok then
+                local keyError=tostring(method)
+                if release()and not state.stopped then
+                    ok,method=pcall(second)
+                    if not ok then method=keyError.." | "..tostring(method)end
+                end
+            end
+            release()
+            if not state.stopped then
+                if ok then
+                    state.status="sent";state.method=method;state.preferMouse=method=="VirtualUser";state.sent=state.sent+1;state.lastSent=os.clock();state.lastError=nil
+                else state.status="unsupported";state.lastError=tostring(method)end
+            end
+            state.busy=false;state.thread=nil
+        end)
+        return true
+    end
+    state.eventAvailable=connect(player.Idled,function(elapsed)
+        if state.stopped then return end
+        state.events=state.events+1
+        if type(elapsed)=="number"then
+            if state.lastIdleTime and elapsed>state.lastIdleTime and state.lastSent then state.preferMouse=state.method~="VirtualUser"end
+            state.lastIdleTime=elapsed
+        end
+        pulse(true)
+    end)
+    if input then
+        connect(input.InputBegan,function()state.lastInput=os.clock()end)
+        connect(input.InputChanged,function()state.lastInput=os.clock()end)
+    end
+    function state.tick(at)
+        if state.stopped then return end
+        if state.busy and at-state.lastAttempt>10 then cancel();state.status="unsupported";state.lastError="가상 입력 응답 지연"end
+        if at>=state.nextWake then pulse(false)end
+    end
+    function state.stop()
+        if state.stopped then return end
+        state.stopped=true
+        for _,link in ipairs(links)do pcall(function()link:Disconnect()end)end
+        table.clear(links);cancel();state.status="stopped"
+    end
+    return state
+end
+
+local function createLiteFruitReceipt(player,replicated,eligible)
+    local seen=setmetatable({},{__mode="k"})
+    local pending=setmetatable({},{__mode="k"})
+    local pendingLinks={}
+    local function clearPending(tool)
+        local link=pendingLinks[tool]
+        if link then link:Disconnect();pendingLinks[tool]=nil end
+        pending[tool]=nil
+    end
+    local containers={}
+    local links={}
+    local received=false
+    local stopped=false
+    local nextScan=0
+    local lastPhaseAt=-math.huge
+    local function inPhase()
+        local state=replicated:GetAttribute("SeaMonsterSpawnText")
+        local active=type(state)=="string"and state:upper():find("UNLEASHED",1,true)~=nil
+        if active then lastPhaseAt=os.clock()end
+        return active
+    end
+    local function isFruit(tool)
+        return tool:IsA("Tool")and(tool:GetAttribute("LegacyFruit")==true or tool:FindFirstChild("FruitModel")~=nil or tool:FindFirstChild("RootPart")~=nil)
+    end
+    local function inspect(object,baseline)
+        if stopped or received then return end
+        local tool=object
+        while tool and tool~=player do
+            if tool:IsA("Tool")then break end
+            tool=tool.Parent
+        end
+        if not tool or tool==player then return end
+        local owner=tool.Parent
+        local owned=false
+        while owner do
+            for _,group in pairs(containers)do
+                if owner==group.object then owned=true;break end
+            end
+            if owned then break end
+            owner=owner.Parent
+        end
+        if not owned then return end
+        if baseline then seen[tool]=true;clearPending(tool);return end
+        if seen[tool]then return end
+        local now=os.clock()
+        if eligible and not eligible()then return end
+        if not pending[tool]then
+            pending[tool]=now
+            pendingLinks[tool]=tool:GetAttributeChangedSignal("LegacyFruit"):Connect(function()inspect(tool,false)end)
+        end
+        local active=inPhase()
+        if isFruit(tool)and(active or now-lastPhaseAt<=5 or eligible and eligible())and(not eligible or eligible())then
+            received=true
+            seen[tool]=true
+            for waiting in pairs(pending)do clearPending(waiting)end
+        end
+    end
+    local function connect(signal,callback)
+        links[#links+1]=signal:Connect(callback)
+    end
+    local function clearContainer(kind)
+        local previous=containers[kind]
+        if previous then
+            for _,link in ipairs(previous.links)do pcall(function()link:Disconnect()end)end
+            containers[kind]=nil
+        end
+    end
+    local function watch(container,kind,baseline)
+        if containers[kind]and containers[kind].object==container then return end
+        clearContainer(kind)
+        if not container then return end
+        local group={object=container,links={}}
+        containers[kind]=group
+        group.links[1]=container.ChildAdded:Connect(function(object)inspect(object,false)end)
+        group.links[2]=container.DescendantAdded:Connect(function(object)inspect(object,false)end)
+        for _,object in ipairs(container:GetChildren())do inspect(object,baseline)end
+    end
+    inPhase()
+    if player then
+        watch(player:FindFirstChild("Backpack"),"backpack",true)
+        watch(player.Character,"character",true)
+        connect(player.ChildAdded,function(child)if child.Name=="Backpack"then watch(child,"backpack",false)end end)
+        connect(player.CharacterAdded,function(character)watch(character,"character",false)end)
+        connect(player.CharacterRemoving,function()clearContainer("character")end)
+        connect(replicated:GetAttributeChangedSignal("SeaMonsterSpawnText"),inPhase)
+    end
+    return function()
+        if stopped then return false end
+        if received then return true end
+        inPhase()
+        local now=os.clock()
+        if now>=nextScan then
+            nextScan=now+0.5
+            for _,group in pairs(containers)do
+                for _,object in ipairs(group.object:GetChildren())do inspect(object,false)end
+            end
+            for tool,at in pairs(pending)do
+                if not tool.Parent or now-at>15 then seen[tool]=true;clearPending(tool)
+                else inspect(tool,false)end
+            end
+        end
+        return received
+    end,function()
+        stopped=true
+        for tool in pairs(pending)do clearPending(tool)end
+        for _,link in ipairs(links)do pcall(function()link:Disconnect()end)end
+        links={}
+        clearContainer("backpack")
+        clearContainer("character")
+    end
+end
+
+local function createHydraLite(context)
+    local world,player,replicated=context.world,context.player,context.replicated
+    local state={received=false,lastLootAt=-math.huge,settleUntil=0,stopped=false,lastInteract=-math.huge}
+    local records,links,islandLinks={},{},{}
+    local islands
+    local wasAlive=false
+    local nextRemotes=0
+    local remoteBound={}
+    local hold=context.storage.SetSailLiteFruitHold
+    if type(hold)=="table"and hold.job==game.JobId then state.received=true;state.hold=hold end
+    local function keep(event,fn,bucket)
+        local link=event:Connect(fn);bucket=bucket or links;bucket[#bucket+1]=link;return link
+    end
+    local function disconnect(bucket)for _,link in ipairs(bucket)do pcall(function()link:Disconnect()end)end;table.clear(bucket)end
+    local function under(object,parent)
+        local cursor=object
+        while cursor do if cursor==parent then return true end;cursor=cursor.Parent end
+        return false
+    end
+    local function findRecord(object)
+        local cursor=object
+        while cursor and cursor~=world do if records[cursor]then return records[cursor]end;cursor=cursor.Parent end
+    end
+    local function chestName(object)
+        local attr=object:GetAttribute("Name")
+        return type(attr)=="string"and attr or tostring(object.Name)
+    end
+    local function hydraContext(object)
+        local name=chestName(object)
+        if name:sub(1,3)=="HD_"then return true end
+        if name:sub(1,3)=="SK_"then return false end
+        local cursor=object
+        while cursor and cursor~=world do if cursor.Name=="HydraStand"then return true end;cursor=cursor.Parent end
+        return false
+    end
+    local function relevant(object)
+        if not(object:IsA("Model")or object:IsA("BasePart"))then return false end
+        local name=chestName(object)
+        return hydraContext(object)and(name:sub(1,3)=="HD_"or name:lower():find("chest",1,true)~=nil or object.Name=="HydraStand")
+    end
+    local function detach(object)
+        local record=records[object]
+        if not record then return end
+        disconnect(record.links);records[object]=nil
+    end
+    local function refresh(record)
+        local object=record.object
+        record.root=object:IsA("BasePart")and object or object.PrimaryPart
+        local prompt,click,touch,visible=false,false,false,false
+        for item in pairs(record.items)do
+            if not under(item,object)then record.items[item]=nil
+            elseif item:IsA("ProximityPrompt")then
+                record.explicit=true
+                if item.Enabled then prompt=true end
+            elseif item:IsA("ClickDetector")then
+                record.explicit=true
+                if item.MaxActivationDistance>0 then click=true end
+            elseif item:IsA("TouchTransmitter")then
+                local part=item.Parent
+                if part and part:IsA("BasePart")and part.CanTouch then touch=true end
+            elseif item:IsA("BasePart")then
+                if item.Name=="RootPart"or not record.root then record.root=item end
+                if item.CanTouch and item.Transparency<1 then visible=true end
+            end
+        end
+        local consumed=record.received
+        local cursor=object
+        while cursor and cursor~=world do
+            if cursor:GetAttribute("Opened")==true or cursor:GetAttribute("Collected")==true then consumed=true;break end
+            cursor=cursor.Parent
+        end
+        local active
+        if record.explicit then active=prompt or click else active=touch or(not record.fallback and visible)end
+        record.pending=not consumed and active
+        record.dirty=false
+    end
+    local function track(object,tagged)
+        if records[object]or not under(object,world)then return records[object]end
+        if not(object:IsA("Model")or object:IsA("BasePart"))then return end
+        if not relevant(object)and not(tagged and hydraContext(object))then return end
+        local ancestor=findRecord(object.Parent)
+        if ancestor and not ancestor.fallback then return ancestor end
+        local record={object=object,items={},links={},dirty=true,fallback=object.Name=="HydraStand",explicit=false}
+        records[object]=record
+        if not record.fallback then state.settleUntil=math.max(state.settleUntil,os.clock()+1.5)end
+        local function watch(item)
+            if record.items[item]then return end
+            record.items[item]=true
+            keep(item.AttributeChanged,function()record.dirty=true end,record.links)
+            if item:IsA("ProximityPrompt")then keep(item:GetPropertyChangedSignal("Enabled"),function()record.dirty=true end,record.links)
+            elseif item:IsA("ClickDetector")then keep(item:GetPropertyChangedSignal("MaxActivationDistance"),function()record.dirty=true end,record.links)
+            elseif item:IsA("BasePart")then
+                keep(item:GetPropertyChangedSignal("CanTouch"),function()record.dirty=true end,record.links)
+                keep(item:GetPropertyChangedSignal("Transparency"),function()record.dirty=true end,record.links)
+            end
+        end
+        watch(object)
+        for _,item in ipairs(object:GetDescendants())do watch(item)end
+        keep(object.DescendantAdded,function(item)watch(item);record.dirty=true end,record.links)
+        keep(object.DescendantRemoving,function(item)record.items[item]=nil;record.dirty=true end,record.links)
+        keep(object.AncestryChanged,function()if not under(object,world)then detach(object)else record.dirty=true end end,record.links)
+        refresh(record)
+        return record
+    end
+    local function watchIsland(island)
+        if islandLinks[island]then return end
+        local name=tostring(island.Name)
+        if not(name:find("Sea King",1,true)or name:find("Legacy Island",1,true))then return end
+        local bucket={};islandLinks[island]=bucket
+        keep(island.DescendantAdded,function(item)track(item,false)end,bucket)
+        keep(island.DescendantRemoving,function(item)if records[item]then detach(item)end end,bucket)
+        for _,item in ipairs(island:GetDescendants())do if relevant(item)and item.Name~="HydraStand"then track(item,false)end end
+        local stand=island:FindFirstChild("HydraStand")
+        if stand then track(stand,false)end
+    end
+    local islandRootLinks={}
+    local function bindIslands(folder)
+        if islands==folder then return end
+        disconnect(islandRootLinks)
+        for _,bucket in pairs(islandLinks)do disconnect(bucket)end
+        table.clear(islandLinks)
+        islands=folder
+        if not folder then return end
+        keep(folder.ChildAdded,watchIsland,islandRootLinks)
+        keep(folder.ChildRemoved,function(island)
+            local bucket=islandLinks[island]
+            if bucket then disconnect(bucket);islandLinks[island]=nil end
+            for object in pairs(records)do if under(object,island)then detach(object)end end
+        end,islandRootLinks)
+        for _,island in ipairs(folder:GetChildren())do watchIsland(island)end
+    end
+    bindIslands(world:FindFirstChild("Island"))
+    keep(world.ChildAdded,function(child)if child.Name=="Island"then bindIslands(child)end end)
+    keep(world.ChildRemoved,function(child)if child==islands then bindIslands(nil)end end)
+    local collectionOK,collection=pcall(function()return game:GetService("CollectionService")end)
+    if collectionOK and collection then
+        keep(collection:GetInstanceAddedSignal("ChestReward"),function(object)track(object,true)end)
+        for _,object in ipairs(collection:GetTagged("ChestReward"))do track(object,true)end
+    end
+    local function eligible()
+        return context.enabled()and not context.hasBoss()and os.clock()-state.lastLootAt<=15
+    end
+    local fruitReceived,stopFruit=createLiteFruitReceipt(player,replicated,eligible)
+    local function receipt(action,data)
+        if type(data)~="table"then return end
+        local now=os.clock()
+        if(action=="ChestOpen"or action=="ChestOpen2")and typeof(data.Target)=="Instance"then
+            local record=findRecord(data.Target)
+            if not record then
+                local cursor=data.Target
+                while cursor and cursor~=world do if relevant(cursor)then record=track(cursor,true);break end;cursor=cursor.Parent end
+            end
+            if record then
+                if record.dirty then refresh(record)end
+                record.openAt=now
+                record.openPosition=typeof(data.StartCF)=="CFrame"and data.StartCF.Position or record.root and record.root.Position
+                state.settleUntil=math.max(state.settleUntil,now+1.5)
+            end
+        elseif action=="StatsPopup"and typeof(data.CoinPos)=="Vector3"and((tonumber(data.Beli)or 0)>0 or(tonumber(data.Gem)or 0)>0)then
+            local character=player.Character
+            local root=character and character:FindFirstChild("HumanoidRootPart")
+            if not root or(root.Position-data.CoinPos).Magnitude>35 then return end
+            local best,distance
+            for _,record in pairs(records)do
+                if not record.received and record.openAt and now>=record.openAt and now-record.openAt<=15 and typeof(record.openPosition)=="Vector3"then
+                    local d=(record.openPosition-data.CoinPos).Magnitude
+                    if d<=12 and(not distance or d<distance)then best=record;distance=d end
+                end
+            end
+            if best then
+                best.received=true;best.pending=false
+                state.lastLootAt=now;state.settleUntil=math.max(state.settleUntil,now+1.5)
+            end
+        end
+    end
+    local function bindRemotes(now)
+        if now<nextRemotes then return end
+        nextRemotes=now+2
+        local chest=replicated:FindFirstChild("Chest")
+        local remotes=chest and chest:FindFirstChild("Remotes")
+        local events=remotes and remotes:FindFirstChild("Events")
+        if not events then return end
+        for _,name in ipairs({"PeodizEvent","PopupEvent"})do
+            local remote=events:FindFirstChild(name)
+            if remote and remoteBound[name]~=remote and remote:IsA("RemoteEvent")then
+                if remoteBound[name.."_link"]then remoteBound[name.."_link"]:Disconnect()end
+                remoteBound[name]=remote
+                remoteBound[name.."_link"]=keep(remote.OnClientEvent,function(action,data)
+                    if name=="PeodizEvent"and(action=="ChestOpen"or action=="ChestOpen2")or name=="PopupEvent"and action=="StatsPopup"then receipt(action,data)end
+                end)
+            end
+        end
+    end
+    function state.update(now)
+        if state.stopped then return end
+        if state.received then return end
+        bindRemotes(now)
+        local alive=context.hasBoss()
+        if alive then wasAlive=true
+        elseif wasAlive then wasAlive=false;state.settleUntil=math.max(state.settleUntil,now+1.5)end
+        if not state.received and fruitReceived()then
+            local character=player.Character
+            local root=character and character:FindFirstChild("HumanoidRootPart")
+            local position=root and root.Position
+            state.received=true
+            state.hold={job=game.JobId,x=position and position.X or 0,z=position and position.Z or 0}
+            context.storage.SetSailLiteFruitHold=state.hold
+        end
+    end
+    function state.clearHold()
+        if not state.received then return false end
+        state.received=false;state.hold=nil;context.storage.SetSailLiteFruitHold=nil
+        stopFruit();fruitReceived,stopFruit=createLiteFruitReceipt(player,replicated,eligible)
+        state.lastLootAt=-math.huge;state.settleUntil=0
+        return true
+    end
+    function state.loot(root)
+        local best,distance
+        for object,record in pairs(records)do
+            if not under(object,world)then detach(object)
+            else
+                if record.dirty then refresh(record)end
+                local blocked=false
+                if record.fallback then
+                    if record.hasConcrete then blocked=true
+                    else
+                        for other,r in pairs(records)do
+                            if not r.fallback and under(other,object)then record.hasConcrete=true;blocked=true;break end
+                        end
+                    end
+                end
+                local awaiting=not record.received and record.openAt and record.attemptAt and os.clock()-record.openAt<=15
+                if(record.pending or awaiting)and not blocked and record.root then
+                    local d=(record.root.Position-root.Position).Magnitude
+                    if not distance or d<distance then best=record;distance=d end
+                end
+            end
+        end
+        return best
+    end
+    function state.hasLoot(now)
+        if state.received or now<state.settleUntil then return true end
+        local character=player.Character
+        local root=character and character:FindFirstChild("HumanoidRootPart")
+        return root and state.loot(root)~=nil or false
+    end
+    function state.interact(record,root,now)
+        state.lastLootAt=now
+        if record.openAt and record.attemptAt and now-record.openAt<=15 and not record.received then return end
+        if now-state.lastInteract<0.75 then return end
+        state.lastInteract=now
+        record.attemptAt=now
+        for item in pairs(record.items)do
+            if under(item,record.object)then
+                if item:IsA("ProximityPrompt")and item.Enabled and type(fireproximityprompt)=="function"then pcall(fireproximityprompt,item);return end
+                if item:IsA("ClickDetector")and item.MaxActivationDistance>0 and type(fireclickdetector)=="function"then pcall(fireclickdetector,item);return end
+                if item:IsA("TouchTransmitter")and item.Parent and type(firetouchinterest)=="function"then
+                    local part=item.Parent
+                    pcall(firetouchinterest,root,part,0)
+                    task.defer(function()if not state.stopped then pcall(firetouchinterest,root,part,1)end end)
+                    return
+                end
+            end
+        end
+    end
+    function state.stop()
+        state.stopped=true;stopFruit()
+        disconnect(links);disconnect(islandRootLinks)
+        for _,bucket in pairs(islandLinks)do disconnect(bucket)end
+        for object in pairs(records)do detach(object)end
+    end
+    return state
+end
+
+local materialOptions={
+    [1]={
+        {name="Angellic's Feather",key="material_1_angellic_s_feather",mob="Sky Soldier [Lv. 800]",spawn=CFrame.new(-4589,222,1151)},
+        {name="Fresh Fish",key="material_1_fresh_fish",mob="Fighter Fishman [Lv. 180]",spawn=CFrame.new(-856,52,-1422)},
+        {name="Gunpowder",key="material_1_gunpowder",mob="Naval personnel [Lv. 1200]",spawn=CFrame.new(-1308,69,2148)},
+        {name="Leather",key="material_1_leather",mob="Commander [Lv. 100]",spawn=CFrame.new(-2122,92,-2549)},
+        {name="Rusted Scrap",key="material_1_rusted_scrap",mob="Clown Swordman [Lv. 50]",spawn=CFrame.new(-764,97,-3546)},
+        {name="Shark's Canine",key="material_1_shark_s_canine",mob="Seasoned Fishman [Lv. 2200]",spawn=CFrame.new(-1801,40,6451)},
+        {name="Thief's rag",key="material_1_thief_s_rag",mob="Desert Marauder [Lv. 675]",spawn=CFrame.new(-2750,73,-777)},
+        {name="Twilight's Orb",key="material_1_twilight_s_orb",mob="Shadow Master [Lv. 1650]",spawn=CFrame.new(-2849,20,4319)},
+        {name="Undead's Ooze",key="material_1_undead_s_ooze",mob="Zombie [Lv. 1500]",spawn=CFrame.new(-2789,16,4188)},
+    },
+    [2]={
+        {name="Bread Crumbs",key="material_2_bread_crumbs",mob="Chess Soldier [Lv. 3200]",spawn=CFrame.new(-7,77,8164)},
+        {name="Carrot",key="material_2_carrot",mob="Beast Pirate [Lv. 2250]",spawn=CFrame.new(-4114,57,113)},
+        {name="Dark Beard's Totem",key="material_2_dark_beard_s_totem",mob="Supreme Swordman [Lv. 3425]",spawn=CFrame.new(-9647,114,-4483)},
+        {name="Dragon's Orb",key="material_2_dragon_s_orb",mob="Elite Skeleton [Lv. 3100]",spawn=CFrame.new(-5926,98,7183)},
+        {name="Essence of Fire",key="material_2_essence_of_fire",mob="Flame User [Lv. 3200]",spawn=CFrame.new(1990,35,1419)},
+        {name="Ice Cystal",key="material_2_ice_cystal",mob="Azlan [Lv. 3300]",spawn=CFrame.new(-832,69,-2860)},
+        {name="Iron Ingot",key="material_2_iron_ingot",mob="Dead Troupe [Lv. 3800]",spawn=CFrame.new(9716,93,-4292)},
+        {name="Lost Ruby",key="material_2_lost_ruby",mob="Pharaoh [Lv. 3175]",spawn=CFrame.new(2048,49,1632)},
+        {name="Lucidus's Totem",key="material_2_lucidus_s_totem",mob="Hefty [Lv. 3550]",spawn=CFrame.new(-9993,87,421)},
+        {name="Magma Cystal",key="material_2_magma_cystal",mob="The Volcano [Lv. 3325]",spawn=CFrame.new(-152,173,-3579)},
+        {name="Pile of Bones",key="material_2_pile_of_bones",mob="Skull Pirate [Lv. 3050]",spawn=CFrame.new(-6400,78,6907)},
+        {name="Rusted Scrap",key="material_2_rusted_scrap",mob="Beast Pirate [Lv. 2250]",spawn=CFrame.new(-4114,57,113)},
+        {name="Samurai Badage",key="material_2_samurai_badage",mob="Violet Samurai [Lv. 2500]",spawn=CFrame.new(-4969,105,-1007)},
+    },
+    [3]={
+        {name="Coral",key="material_3_coral",mob="Depths Voyager [Lv. 5300]",spawn=CFrame.new(-9855,94,12383)},
+        {name="Essence of Fire",key="material_3_essence_of_fire",mob="Allosaurus [Lv. 5350]",spawn=CFrame.new(-10682,185,12081)},
+        {name="Leather",key="material_3_leather",mob="Wilderness Gorilla [Lv. 4325]",spawn=CFrame.new(4865,45,9876)},
+        {name="Pearl",key="material_3_pearl",mob="Depths Voyager [Lv. 5300]",spawn=CFrame.new(-9855,94,12383)},
+        {name="Sea Artifact",key="material_3_sea_artifact",mob="Depths Voyager [Lv. 5300]",spawn=CFrame.new(-9855,94,12383)},
+        {name="Shark's Canine",key="material_3_shark_s_canine",mob="Tidal Warrior [Lv. 4450]",spawn=CFrame.new(-506,26,-8673)},
+        {name="Shark's Fin",key="material_3_shark_s_fin",mob="Fishman Guardian [Lv. 4150]",spawn=CFrame.new(1786,66,86)},
+    },
+}
+
+local storage=type(getgenv)=="function"and getgenv()or _G
+local previous=storage.SetSailLite
+if type(previous)=="table"and type(previous.Stop)=="function"then
+    if type(previous.Sync)=="table"then previous.Sync.suspended=true end
+    pcall(previous.Stop)
+end
+local Players=game:GetService("Players")
+local World=game:GetService("Workspace")
+local Replicated=game:GetService("ReplicatedStorage")
+local Input=game:GetService("UserInputService")
+local player=Players.LocalPlayer
+local ownSea=({[4520749081]=1,[6381829480]=2,[15759515082]=3})[game.PlaceId]
+local bossOptions={
+    {name="Karken",key="boss_karken",default=false},
+    {name="SeaDragon",key="boss_seadragon",default=true},
+    {name="ThirdSeaDragon",key="boss_thirdseadragon",default=true},
+    {name="ThirdSeaEldritch Crab",key="boss_crab",default=true}
+}
+local pteranodonName="Pteranodon [Lv. 12500]"
+local potential={HydraSeaKing=true,Karken=true,Kraken=true,FuryTentacle=true,SeaDragon=true,ThirdSeaDragon=true,["ThirdSeaEldritch Crab"]=true,[pteranodonName]=true}
+local classes={
+    {key="melee",tooltip="Combat",stat="FightingStyle",folder="FightingStyleSkills",prefix="FS_",native="skill_melee",keys={"Z","X","C","V","B","E"}},
+    {key="sword",tooltip="Sword",stat="SwordName",folder="SwordSkills",prefix="SW_",native="skill_sword",keys={"Z","X"}},
+    {key="fruit",tooltip="Fruit Power",stat="DFName",folder="FruitSkills",prefix="DF_",native="skill_fruit",keys={"Z","X","C","V","B","E"}}
+}
+local config={enabled={true},m1={true},hop={true},auto_start={true},pteranodon_mode={false},material_mode={false}}
+for _,option in ipairs(bossOptions)do config[option.key]={option.default}end
+for _,entries in pairs(materialOptions)do for _,entry in ipairs(entries)do config[entry.key]={false}end end
+local ownMaterials=materialOptions[ownSea]or{}
+local materialNames,materialRoutes,materialShadow={},{},{}
+local materialCursor,materialRouteUntil,materialNextMove=1,0,0
+local lastMaterialMode=false
+for _,kind in ipairs(classes)do
+    config[kind.key]={true}
+    for _,key in ipairs(kind.keys)do
+        config[kind.key.."_"..key]={true}
+    end
+end
+local memory=storage.SetSailLiteV4Memory
+if type(memory)~="table"then memory={};storage.SetSailLiteV4Memory=memory end
+local sync=createSharedSettings(memory,storage.SetSailLiteInstanceId)
+local controller={Settings=config,Sync=sync.state,Status="설정 읽는 중",Version=10,Loaded=false,Sea=ownSea,Mode=ownSea==2 and"Hydra Only"or"Set Sail",Materials=ownMaterials,SelectedMaterialCount=0}
+storage.SetSailLite=controller
+local stopped=false
+local antiIdle=createSetSailAntiIdle(player,Input)
+controller.AntiIdle=antiIdle
+local connections,groups,candidates={},{},{}
+local target,activeRecord,session,skillLane,remote
+local nextRemote,nextSkill,nextEquip,nextM1,nextUI=0,0,0,0,0
+local equipCursor,skillCursor=0,0
+local moduleCache,m1Lanes=setmetatable({},{__mode="k"}),{}
+local gui,master,statusLabel,options,settingsButton,bossMenu,bossButton,holdButton,materialMenu,titleLabel
+local hop,start,relay,hydra
+local initThread
+local refreshMode,refreshMaterials,layoutUI
+local uiBindings={}
+local lastStatus,lastEnabled,lastSyncError,lastReady,lastMode,lastMaterialCount
+local function keep(signal,fn,list)
+    local link=signal:Connect(fn)
+    local bucket=list or connections
+    bucket[#bucket+1]=link
+    return link
+end
+local function disconnect(list)
+    for _,link in ipairs(list)do pcall(function()link:Disconnect()end)end
+    table.clear(list)
+end
+local function setStatus(text)
+    controller.Status=text
+end
+local function ready()
+    return sync.state.status=="ready"or sync.state.status=="partial"
+end
+local function enabled()
+    return not stopped and ready()and config.enabled[1]==true
+end
+local function pteranodonMode()
+    return ownSea==3 and not config.material_mode[1]and config.pteranodon_mode[1]==true
+end
+local function materialMode()
+    return materialOptions[ownSea]~=nil and config.material_mode[1]==true
+end
+local function currentMode()
+    if materialMode()then return"Materials"end
+    return ownSea==2 and"Hydra Only"or(pteranodonMode()and"Pteranodon"or"Set Sail")
+end
+local function targetAllowed(name)
+    if materialMode()then return materialNames[name]==true end
+    if ownSea==2 then return name=="HydraSeaKing"end
+    if ownSea~=3 then return false end
+    if pteranodonMode()then return name==pteranodonName end
+    if name=="FuryTentacle"or name=="Kraken"then name="Karken"end
+    for _,option in ipairs(bossOptions)do if option.name==name then return config[option.key][1]==true end end
+    return false
+end
+local function toggle(key)
+    if stopped or type(config[key])~="table"then return false end
+    config[key][1]=not config[key][1]
+    sync.save(config)
+    nextUI=0
+    return true
+end
+function controller.SetBoss(name,value)
+    if stopped or not ready()or type(value)~="boolean"then return false end
+    if name=="Kraken"then name="Karken"end
+    for _,option in ipairs(bossOptions)do
+        if option.name==name then config[option.key][1]=value;nextUI=0;return sync.save(config)end
+    end
+    return false
+end
+function controller.SetEnabled(value)
+    if stopped or type(value)~="boolean"then return false end
+    if not ready()then return false,"settings_loading"end
+    config.enabled[1]=value
+    local result=sync.save(config)
+    nextUI=0
+    return result
+end
+function controller.SetMode(mode)
+    if stopped or not materialOptions[ownSea]then return false end
+    if mode~="Materials"and not(ownSea==2 and mode=="Hydra Only"or ownSea==3 and(mode=="Set Sail"or mode=="Pteranodon"))then return false end
+    if not ready()then return false,"settings_loading"end
+    local changes={material_mode=mode=="Materials"}
+    if ownSea==3 and mode~="Materials"then changes.pteranodon_mode=mode=="Pteranodon"end
+    local result=sync.setMany(changes)
+    if refreshMode then refreshMode()end
+    if refreshMaterials then refreshMaterials()end
+    nextUI=0
+    return result
+end
+function controller.SetMaterial(name,value)
+    if stopped or not ready()or type(value)~="boolean"then return false end
+    for _,entry in ipairs(ownMaterials)do
+        if entry.name==name then
+            local result=sync.set(entry.key,value)
+            if refreshMaterials then refreshMaterials()end
+            nextUI=0
+            return result
+        end
+    end
+    return false
+end
+function controller.SetAllMaterials(value)
+    if stopped or not ready()or type(value)~="boolean"then return false end
+    local changes={}
+    for _,entry in ipairs(ownMaterials)do changes[entry.key]=value end
+    local result=sync.setMany(changes)
+    if refreshMaterials then refreshMaterials()end
+    nextUI=0
+    return result
+end
+local function valid(record)
+    return record and targetAllowed(record.model.Name)and record.model.Parent==record.folder
+        and record.humanoid and record.humanoid.Parent==record.model and record.humanoid.Health>0
+        and record.root and record.root.Parent==record.model
+end
+local function detachBoss(model)
+    local record=candidates[model]
+    if not record then return end
+    if target==record then target=nil end
+    disconnect(record.links)
+    candidates[model]=nil
+end
+local function attachBoss(model,folder)
+    if candidates[model]or not model:IsA("Model")or not(potential[model.Name]or materialMode()and materialNames[model.Name])then return end
+    local record={model=model,folder=folder,links={}}
+    local function update()
+        record.humanoid=model:FindFirstChildOfClass("Humanoid")
+        record.root=model:FindFirstChild("HumanoidRootPart")
+    end
+    candidates[model]=record
+    update()
+    keep(model.ChildAdded,update,record.links)
+    keep(model.ChildRemoved,update,record.links)
+    keep(model:GetPropertyChangedSignal("Name"),function()if not(potential[model.Name]or materialMode()and materialNames[model.Name])then detachBoss(model)end end,record.links)
+end
+local function detachGroup(folder)
+    local group=groups[folder]
+    if not group then return end
+    disconnect(group.links)
+    for model,record in pairs(candidates)do if record.folder==folder then detachBoss(model)end end
+    groups[folder]=nil
+end
+local function attachGroup(folder)
+    if groups[folder]then return end
+    local group={links={}}
+    groups[folder]=group
+    keep(folder.ChildAdded,function(model)attachBoss(model,folder)end,group.links)
+    keep(folder.ChildRemoved,detachBoss,group.links)
+    for _,model in ipairs(folder:GetChildren())do attachBoss(model,folder)end
+end
+local monsterRoot,monsterLinks=nil,{}
+local function bindMonster(folder)
+    if monsterRoot==folder then return end
+    disconnect(monsterLinks)
+    if monsterRoot then
+        for group in pairs(groups)do if group.Parent==monsterRoot then detachGroup(group)end end
+    end
+    monsterRoot=folder
+    if not folder then return end
+    local function added(child)if child.Name=="Boss"or child.Name=="Mon"then attachGroup(child)end end
+    keep(folder.ChildAdded,added,monsterLinks)
+    keep(folder.ChildRemoved,detachGroup,monsterLinks)
+    for _,child in ipairs(folder:GetChildren())do added(child)end
+end
+keep(World.ChildAdded,function(child)
+    if child.Name=="SeaMonster"then attachGroup(child)elseif child.Name=="Monster"then bindMonster(child)end
+end)
+keep(World.ChildRemoved,function(child)
+    detachGroup(child)
+    if child==monsterRoot then bindMonster(nil)end
+end)
+local sea=World:FindFirstChild("SeaMonster")
+if sea then attachGroup(sea)end
+bindMonster(World:FindFirstChild("Monster"))
+local replicatedMobs
+keep(Replicated.ChildAdded,function(child)
+    if child.Name=="MOB"and lastMaterialMode then replicatedMobs=child;attachGroup(child)end
+end)
+keep(Replicated.ChildRemoved,function(child)if child==replicatedMobs then detachGroup(child);replicatedMobs=nil end end)
+local function getCharacter()
+    local character=player.Character
+    if not character then return end
+    local humanoid=character:FindFirstChildOfClass("Humanoid")
+    local root=character:FindFirstChild("HumanoidRootPart")
+    if humanoid and humanoid.Health>0 and root then return character,humanoid,root end
+end
+local function releaseSession()
+    local old=session
+    session=nil
+    if not old then return end
+    disconnect(old.links)
+    if old.hold then pcall(function()old.hold:Destroy()end)end
+    for part,value in pairs(old.parts)do
+        pcall(function()if part.Parent and part.CanCollide==false then part.CanCollide=value end end)
+    end
+    pcall(function()if old.humanoid.Parent and old.humanoid.PlatformStand==true then old.humanoid.PlatformStand=old.platform end end)
+end
+local function holdCharacter(character,humanoid,root)
+    if session and session.character==character and session.root==root then return end
+    releaseSession()
+    local current={character=character,humanoid=humanoid,root=root,parts={},links={},platform=humanoid.PlatformStand}
+    session=current
+    local function part(object)
+        if object:IsA("BasePart")then current.parts[object]=object.CanCollide;object.CanCollide=false end
+    end
+    for _,object in ipairs(character:GetDescendants())do part(object)end
+    keep(character.DescendantAdded,part,current.links)
+    humanoid.PlatformStand=true
+    local hold=Instance.new("BodyVelocity")
+    current.hold=hold
+    hold.Name="SetSailLiteHold"
+    hold.MaxForce=Vector3.new(100000,100000,100000)
+    hold.Velocity=Vector3.new(0,0,0)
+    hold.Parent=root
+end
+local function pickTarget(root)
+    if valid(target)then return target end
+    local best,distance
+    local route=materialMode()and materialRoutes[materialCursor]
+    for _,record in pairs(candidates)do
+        if valid(record)and(not materialMode()or route and record.model.Name==route.mob)then
+            local d=(record.root.Position-root.Position).Magnitude
+            if not distance or d<distance then best,distance=record,d end
+        end
+    end
+    target=best
+    return best
+end
+local function path(root,...)
+    for index=1,select("#",...)do
+        if not root then return end
+        local name=select(index,...)
+        root=root:FindFirstChild(name)
+    end
+    return root
+end
+local function statName(kind)
+    local value=path(player,"PlayerStats",kind.stat)
+    local name=value and value.Value
+    return type(name)=="string"and name~=""and name or nil
+end
+local function skillRemote(now)
+    if remote and remote.Parent then return remote end
+    if now<nextRemote then return end
+    nextRemote=now+2
+    local found=path(Replicated,"Chest","Remotes","Functions","SkillAction")
+    remote=found and found:IsA("RemoteFunction")and found or nil
+    return remote
+end
+local setIdentity=setthreadidentity or set_thread_identity
+local getIdentity=getthreadidentity or get_thread_identity
+local function hasIdentity()
+    return type(setIdentity)=="function"and type(getIdentity)=="function"
+end
+local function callM1(kind,record,aim)
+    if m1Lanes[kind.key]or not hasIdentity()then return end
+    local name=statName(kind)
+    if not name then return end
+    local module=path(player,"PlayerScripts","Services","ClientSkillHandler",kind.folder)
+    module=module and(module:FindFirstChild(name)or module:FindFirstChild(name.."_Client"))
+    if not module or not module:IsA("ModuleScript")then return end
+    local lane={at=os.clock()}
+    m1Lanes[kind.key]=lane
+    lane.thread=task.spawn(function()
+        local oldIdentity,mouse,oldMouse
+        local ok,message=pcall(function()
+            oldIdentity=getIdentity()
+            setIdentity(2)
+            local api=moduleCache[module]
+            if not api then api=require(module);moduleCache[module]=api end
+            if not enabled()or not valid(record)or target~=record then return end
+            if type(api)~="table"or type(api.M1)~="function"then return end
+            if type(getfenv)=="function"then
+                local context=getfenv(api.M1)
+                if type(context)=="table"and type(context._G)=="table"then
+                    local destination=context._G
+                    local before=destination.MouseHit
+                    local changed=pcall(function()destination.MouseHit=aim end)
+                    if changed then mouse=destination;oldMouse=before;lane.mouse=mouse;lane.oldMouse=oldMouse;lane.aim=aim end
+                end
+            end
+            api.M1()
+        end)
+        if mouse and mouse.MouseHit==aim then pcall(function()mouse.MouseHit=oldMouse end)end
+        if oldIdentity~=nil then pcall(setIdentity,oldIdentity)end
+        if not ok then controller.LastCombatError=tostring(message)end
+        if m1Lanes[kind.key]==lane then m1Lanes[kind.key]=nil end
+    end)
+end
+local function releaseSkill(lane)
+    if not lane or not lane.started or lane.released then return end
+    lane.released=true
+    pcall(function()lane.remote:InvokeServer(lane.code,{Type="Up",MouseHit=lane.aim})end)
+end
+local function castSkill(now,record,aim)
+    if skillLane then return end
+    local endpoint=skillRemote(now)
+    if not endpoint then return end
+    local slots={}
+    for _,kind in ipairs(classes)do
+        if config[kind.key][1]then
+            local name=statName(kind)
+            if name then
+                for _,key in ipairs(kind.keys)do
+                    if config[kind.key.."_"..key][1]then slots[#slots+1]=kind.prefix..name.."_"..key end
+                end
+            end
+        end
+    end
+    if #slots==0 then return end
+    skillCursor=skillCursor%#slots+1
+    local lane={remote=endpoint,code=slots[skillCursor],aim=aim,at=now}
+    skillLane=lane
+    lane.thread=task.spawn(function()
+        if enabled()and target==record and valid(record)then
+            lane.started=true
+            local ok,message=pcall(function()endpoint:InvokeServer(lane.code,{Type="Down",MouseHit=aim})end)
+            releaseSkill(lane)
+            if not ok then controller.LastCombatError=tostring(message)end
+        end
+        if skillLane==lane then skillLane=nil end
+    end)
+end
+local function cancelLanes()
+    local lane=skillLane
+    skillLane=nil
+    if lane then
+        if lane.thread and type(task.cancel)=="function"then pcall(task.cancel,lane.thread)end
+        if lane.started and not lane.released then
+            local cleanup=task.spawn(releaseSkill,lane)
+            if type(task.delay)=="function"and type(task.cancel)=="function"then
+                task.delay(2,function()pcall(task.cancel,cleanup)end)
+            end
+        end
+    end
+    for key,laneM1 in pairs(m1Lanes)do
+        if laneM1.thread and type(task.cancel)=="function"then pcall(task.cancel,laneM1.thread)end
+        if laneM1.mouse and laneM1.mouse.MouseHit==laneM1.aim then pcall(function()laneM1.mouse.MouseHit=laneM1.oldMouse end)end
+        m1Lanes[key]=nil
+    end
+end
+local function equip(character,humanoid)
+    equipCursor=equipCursor%#classes+1
+    local kind=classes[equipCursor]
+    if not config[kind.key][1]then return end
+    local name=statName(kind)
+    if not name then return end
+    if character:FindFirstChild(name)then return end
+    local bag=player:FindFirstChild("Backpack")
+    local tool=bag and bag:FindFirstChild(name)
+    if not tool and bag then
+        for _,item in ipairs(bag:GetChildren())do
+            if item:IsA("Tool")and item.ToolTip==kind.tooltip then tool=item;break end
+        end
+    end
+    if tool and tool:IsA("Tool")and not character:FindFirstChild(tool.Name)then humanoid:EquipTool(tool)end
+end
+local function idle(text)
+    target=nil;activeRecord=nil
+    releaseSession()
+    if skillLane or next(m1Lanes)then cancelLanes()end
+    if text then setStatus(text)end
+end
+refreshMode=function()
+    local mode=currentMode()
+    if mode==controller.Mode then return end
+    controller.Mode=mode
+    if hop then hop.reset()end
+    idle()
+    nextSkill=0;nextM1=0;nextEquip=0;nextUI=0
+end
+refreshMaterials=function()
+    if not ready()then return end
+    local active=materialMode()and config.enabled[1]==true
+    local modeChanged=active~=lastMaterialMode
+    local changed=modeChanged
+    local count=0
+    for _,entry in ipairs(ownMaterials)do
+        local selected=config[entry.key][1]==true
+        if materialShadow[entry.key]~=selected then materialShadow[entry.key]=selected;changed=true end
+        if selected then count=count+1 end
+    end
+    controller.SelectedMaterialCount=count
+    if not changed then return end
+    lastMaterialMode=active
+    table.clear(materialNames);table.clear(materialRoutes)
+    if active then
+        for _,entry in ipairs(ownMaterials)do
+            if materialShadow[entry.key]and not materialNames[entry.mob]then
+                materialNames[entry.mob]=true
+                materialRoutes[#materialRoutes+1]=entry
+            end
+        end
+    end
+    materialCursor=1;materialRouteUntil=0;materialNextMove=0
+    if active or modeChanged then idle()end
+    if not active and replicatedMobs then detachGroup(replicatedMobs);replicatedMobs=nil end
+    for model in pairs(candidates)do if not potential[model.Name]and not materialNames[model.Name]then detachBoss(model)end end
+    if active then
+        local folder=Replicated:FindFirstChild("MOB")
+        if folder then replicatedMobs=folder;attachGroup(folder)end
+        for folder in pairs(groups)do for _,model in ipairs(folder:GetChildren())do attachBoss(model,folder)end end
+    end
+    nextUI=0
+end
+local visits=storage.SetSailLiteVisits
+if type(visits)~="table"then visits={};storage.SetSailLiteVisits=visits end
+visits[tostring(game.JobId):lower()]=os.time()
+local cachePath="\078\084\084 HUB/Set Sail Lite V4/Runtime.lua"
+local cacheReady=false
+local function writeCache()
+    if cacheReady then return true end
+    if type(writefile)~="function"or type(readfile)~="function"then return false end
+    local source=storage.SetSailLiteSource
+    if type(source)~="string"then
+        local ok,value=pcall(readfile,cachePath)
+        if ok then source=value end
+    end
+    if type(source)~="string"or source==""then return false end
+    local ok=pcall(function()
+        local matches,existing=pcall(readfile,cachePath)
+        if not matches or existing~=source then writefile(cachePath,source)end
+        assert(readfile(cachePath)==source,"자동실행 파일 저장 실패")
+    end)
+    cacheReady=ok
+    return ok
+end
+local function carry()
+    local text={}
+    if type(memory["\078\084\084SharedSettingsWriter"])=="string"then
+        text[#text+1]="getgenv().SetSailLiteV4Memory={\078\084\084SharedSettingsWriter="..string.format("%q",memory["\078\084\084SharedSettingsWriter"]).."};"
+    end
+    text[#text+1]="getgenv().SetSailLiteInstanceId="..string.format("%q",sync.state.actor)..";"
+    text[#text+1]="getgenv().SetSailLiteVisits={"
+    local recent={}
+    for job,at in pairs(visits)do
+        if type(job)=="string"and type(at)=="number"and os.time()-at<300 then recent[#recent+1]={job,at}end
+    end
+    table.sort(recent,function(a,b)return a[2]>b[2]end)
+    table.clear(visits)
+    for index,entry in ipairs(recent)do
+        if index>64 then break end
+        visits[entry[1]]=entry[2]
+        text[#text+1]="["..string.format("%q",entry[1]).."]="..tostring(entry[2])..","
+    end
+    text[#text+1]="};"
+    return table.concat(text)
+end
+relay=createSetSailRelay({},writeCache,cachePath,carry)
+controller.Relay=relay
+start=createSetSailStart(player,function()return not stopped and ready()and config.auto_start[1]==true end)
+controller.Start=start
+local function hasBoss()
+    for _,record in pairs(candidates)do if valid(record)then return true end end
+    return false
+end
+hop=createSetSailHop({player=player,relay=relay,visits=visits,enabled=function()return enabled()and not materialMode()and config.hop[1]==true end,status=function(text)
+    if hydra and hydra.received then setStatus(text.." · Fruit Received / Y=2000")else setStatus(text)end
+end,kind=function()return ownSea==2 and"skhdgs"or(pteranodonMode()and"Boss-KL"or"Set-Sail")end,label=function()return ownSea==2 and"Hydra"or currentMode()end,matches=function(title)
+    local key=type(title)=="string"and title:lower():gsub("[^%w]","")or""
+    if ownSea==2 then return key:find("hydra",1,true)~=nil end
+    if pteranodonMode()then return key:find("pteranodon",1,true)~=nil end
+    if key=="kraken"then key="karken"end
+    for _,option in ipairs(bossOptions)do
+        if config[option.key][1]and key==option.name:lower():gsub("[^%w]","")then return true end
+    end
+    return false
+end,hasBoss=function()
+    if hydra and hydra.received then return false end
+    return hasBoss()or hydra and hydra.hasLoot(os.clock())or false
+end})
+controller.Hop=hop
+if ownSea==2 then
+    hydra=createHydraLite({world=World,player=player,replicated=Replicated,storage=storage,enabled=function()return enabled()and not materialMode()end,hasBoss=hasBoss})
+    controller.Hydra=hydra
+end
+function controller.ClearFruitHold()
+    return hydra and hydra.clearHold()or false
+end
+local function combatTick()
+    refreshMode()
+    refreshMaterials()
+    local now=os.clock()
+    local starting=start.tick(now)
+    if not enabled()then hop.reset();idle(ready()and"꺼짐"or"설정 공유 연결 확인 중");return end
+    if ownSea~=2 and ownSea~=3 and not materialMode()then hop.reset();idle("1세계는 재료 모드를 선택해 주세요");return end
+    if starting then hop.reset();idle(config.auto_start[1]and"게임 시작 버튼 클릭 중"or"게임 시작 버튼 대기");return end
+    local character,humanoid,root=getCharacter()
+    if not root then hop.reset();idle("캐릭터 대기");return end
+    if hydra and not materialMode()then
+        hydra.update(now)
+        if hydra.received then
+            target=nil;activeRecord=nil;cancelLanes()
+            holdCharacter(character,humanoid,root)
+            local point=hydra.hold or{}
+            local position=root.Position
+            local x,z=point.x or position.X,point.z or position.Z
+            if math.abs(position.Y-2000)>1 or math.abs(position.X-x)>2 or math.abs(position.Z-z)>2 then root.CFrame=CFrame.new(x,2000,z)end
+            root.AssemblyLinearVelocity=Vector3.new(0,0,0);root.AssemblyAngularVelocity=Vector3.new(0,0,0)
+            if config.hop[1]then hop.tick(now)
+            else hop.reset();setStatus("Fruit Received · Y=2000 · Hop 꺼짐")end
+            return
+        end
+    end
+    if materialMode()and activeRecord and not valid(activeRecord)then
+        target=nil;activeRecord=nil;cancelLanes()
+        materialCursor=materialCursor%math.max(1,#materialRoutes)+1
+        materialRouteUntil=0;materialNextMove=0
+    end
+    local record=pickTarget(root)
+    if not record then
+        if materialMode()then
+            hop.reset()
+            local route=materialRoutes[materialCursor]
+            if not route then idle("재료를 선택해 주세요");return end
+            if materialRouteUntil==0 then materialRouteUntil=now+6
+            elseif now>=materialRouteUntil and#materialRoutes>1 then
+                materialCursor=materialCursor%#materialRoutes+1
+                route=materialRoutes[materialCursor];materialRouteUntil=now+6;materialNextMove=0
+            end
+            target=nil;activeRecord=nil
+            if skillLane or next(m1Lanes)then cancelLanes()end
+            holdCharacter(character,humanoid,root)
+            if now>=materialNextMove then
+                materialNextMove=now+1
+                if(root.Position-route.spawn.Position).Magnitude>20 then root.CFrame=route.spawn end
+            end
+            root.AssemblyLinearVelocity=Vector3.new(0,0,0);root.AssemblyAngularVelocity=Vector3.new(0,0,0)
+            setStatus(route.name.." · 몹 생성 위치 탐색")
+            return
+        end
+        if hydra then
+            local chest=hydra.loot(root)
+            if chest then
+                hop.reset();target=nil;activeRecord=nil;cancelLanes()
+                holdCharacter(character,humanoid,root)
+                root.CFrame=chest.root.CFrame
+                root.AssemblyLinearVelocity=Vector3.new(0,0,0);root.AssemblyAngularVelocity=Vector3.new(0,0,0)
+                hydra.interact(chest,root,now)
+                setStatus("Hydra 상자 수령 확인")
+                return
+            end
+            if now<hydra.settleUntil then hop.reset();idle("Hydra 전리품 확인");return end
+        end
+        if config.hop[1]then idle()else idle("선택한 보스 대기")end
+        if config.hop[1]then hop.tick(now)else hop.reset()end
+        return
+    end
+    hop.reset()
+    if activeRecord~=record then cancelLanes();activeRecord=record;nextSkill=0;nextM1=0 end
+    if skillLane and now-skillLane.at>8 then cancelLanes()end
+    for _,lane in pairs(m1Lanes)do if now-lane.at>8 then cancelLanes();break end end
+    local aim=record.root.CFrame
+    holdCharacter(character,humanoid,root)
+    root.CFrame=aim
+    root.AssemblyLinearVelocity=Vector3.new(0,0,0)
+    root.AssemblyAngularVelocity=Vector3.new(0,0,0)
+    setStatus(record.model.Name.." 공격 중")
+    if now>=nextEquip then nextEquip=now+0.5;equip(character,humanoid)end
+    if now>=nextM1 then
+        nextM1=now+0.25
+        if config.m1[1]then for _,kind in ipairs(classes)do if config[kind.key][1]then callM1(kind,record,aim)end end end
+    end
+    if now>=nextSkill then nextSkill=now+0.25;castSkill(now,record,aim)end
+end
+local function object(class,parent,properties)
+    local item=Instance.new(class)
+    for key,value in pairs(properties)do item[key]=value end
+    item.Parent=parent
+    return item
+end
+local function buildUI()
+    gui=object("ScreenGui",nil,{Name="SetSailLiteUI",ResetOnSpawn=false,ZIndexBehavior=Enum.ZIndexBehavior.Sibling})
+    controller.Gui=gui
+    local parent
+    if type(gethui)=="function"then local ok,value=pcall(gethui);if ok then parent=value end end
+    if not parent then local ok,value=pcall(function()return game:GetService("CoreGui")end);if ok then parent=value end end
+    parent=parent or player:FindFirstChildOfClass("PlayerGui")
+    local parented=parent and pcall(function()gui.Parent=parent end)
+    if not parented then gui.Parent=player:WaitForChild("PlayerGui")end
+    local panel=object("Frame",gui,{Name="Panel",Position=UDim2.fromOffset(14,8),Size=UDim2.fromOffset(300,203),BackgroundColor3=Color3.fromRGB(22,25,32),BorderSizePixel=0,Active=true})
+    object("UICorner",panel,{CornerRadius=UDim.new(0,9)})
+    local title=object("TextLabel",panel,{Name="Title",Text=ownSea==2 and"Hydra Only + Chest + Hop"or"Set Sail Lite",Position=UDim2.fromOffset(12,6),Size=UDim2.new(1,-24,0,28),Font=Enum.Font.GothamBold,TextSize=17,TextColor3=Color3.fromRGB(238,240,245),BackgroundTransparency=1,Active=true})
+    titleLabel=title
+    local modes=ownSea==3 and{"Set Sail","Pteranodon","Materials"}or(ownSea==2 and{"Hydra Only","Materials"}or{"Materials"})
+    local width=(280-(#modes-1)*8)/#modes
+    for index,mode in ipairs(modes)do
+            local label=mode=="Materials"and"재료 파밍"or mode
+            local names={["Set Sail"]="ModeSetSail",Pteranodon="ModePteranodon",["Hydra Only"]="ModeHydra",Materials="ModeMaterials"}
+            local button=object("TextButton",panel,{Name=names[mode],Text=label,Position=UDim2.fromOffset(10+(index-1)*(width+8),38),Size=UDim2.fromOffset(width,28),Font=Enum.Font.Gotham,TextSize=12,TextColor3=Color3.fromRGB(255,255,255),BackgroundColor3=Color3.fromRGB(47,53,65),BorderSizePixel=0})
+            object("UICorner",button,{CornerRadius=UDim.new(0,4)})
+            uiBindings[#uiBindings+1]={mode=mode,button=button,label=label}
+            keep(button.Activated,function()controller.SetMode(mode)end)
+    end
+    master=object("TextButton",panel,{Text="설정 읽는 중",Position=UDim2.fromOffset(12,78),Size=UDim2.new(1,-24,0,35),Font=Enum.Font.GothamBold,TextSize=16,TextColor3=Color3.fromRGB(255,255,255),BackgroundColor3=Color3.fromRGB(65,73,88),BorderSizePixel=0,AutoButtonColor=true})
+    object("UICorner",master,{CornerRadius=UDim.new(0,6)})
+    keep(master.Activated,function()if ready()then toggle("enabled")end end)
+    statusLabel=object("TextLabel",panel,{Text="설정 읽는 중",Position=UDim2.fromOffset(10,117),Size=UDim2.new(1,-20,0,24),Font=Enum.Font.Gotham,TextSize=12,TextColor3=Color3.fromRGB(188,197,209),BackgroundTransparency=1,TextTruncate=Enum.TextTruncate.AtEnd})
+    bossButton=object("TextButton",panel,{Text="Hop Set Sail Boss Multi ▾",Position=UDim2.fromOffset(10,143),Size=UDim2.new(1,-20,0,24),Font=Enum.Font.Gotham,TextSize=12,TextColor3=Color3.fromRGB(159,181,220),BackgroundTransparency=1,Visible=ownSea==3})
+    holdButton=object("TextButton",panel,{Text="열매 수령 후 Y=2000에서 서버 탐색",Position=UDim2.fromOffset(10,143),Size=UDim2.new(1,-20,0,24),Font=Enum.Font.Gotham,TextSize=12,TextColor3=Color3.fromRGB(159,181,220),BackgroundTransparency=1,Visible=ownSea==2})
+    keep(holdButton.Activated,function()controller.ClearFruitHold();nextUI=0 end)
+    bossMenu=object("Frame",panel,{Name="BossSelector",Position=UDim2.fromOffset(10,173),Size=UDim2.new(1,-20,0,132),BackgroundTransparency=1,Visible=false})
+    materialMenu=object("Frame",panel,{Name="MaterialSelector",Position=UDim2.fromOffset(10,173),Size=UDim2.new(1,-20,0,132),BackgroundTransparency=1,Visible=false})
+    for index,value in ipairs({true,false})do
+        local button=object("TextButton",materialMenu,{Name=value and"SelectAllMaterials"or"ClearMaterials",Text=value and"전체 선택"or"전체 해제",Position=UDim2.fromOffset((index-1)*144,0),Size=UDim2.fromOffset(136,26),Font=Enum.Font.Gotham,TextSize=12,TextColor3=Color3.fromRGB(255,255,255),BackgroundColor3=Color3.fromRGB(47,53,65),BorderSizePixel=0})
+        keep(button.Activated,function()controller.SetAllMaterials(value)end)
+    end
+    local materialList=object("ScrollingFrame",materialMenu,{Name="MaterialList",Position=UDim2.fromOffset(0,30),Size=UDim2.fromOffset(280,102),CanvasSize=UDim2.fromOffset(0,#ownMaterials*32),ScrollBarThickness=4,ScrollingDirection=Enum.ScrollingDirection.Y,ClipsDescendants=true,BackgroundTransparency=1,BorderSizePixel=0})
+    settingsButton=object("TextButton",panel,{Text="전투 설정 ▾",Position=UDim2.fromOffset(10,173),Size=UDim2.new(1,-20,0,24),Font=Enum.Font.Gotham,TextSize=12,TextColor3=Color3.fromRGB(159,181,220),BackgroundTransparency=1})
+    options=object("Frame",panel,{Name="Options",Position=UDim2.fromOffset(10,203),Size=UDim2.new(1,-20,0,144),BackgroundTransparency=1,Visible=false})
+    layoutUI=function()
+        local extra=(bossMenu.Visible or materialMenu.Visible)and 132 or 0
+        settingsButton.Position=UDim2.fromOffset(10,173+extra)
+        options.Position=UDim2.fromOffset(10,203+extra)
+        panel.Size=UDim2.fromOffset(300,203+extra+(options.Visible and 144 or 0))
+        settingsButton.Text=options.Visible and"전투 설정 ▴"or"전투 설정 ▾"
+        bossButton.Text=materialMode()and("재료 선택 · "..tostring(controller.SelectedMaterialCount).."개"..(materialMenu.Visible and" ▴"or" ▾"))or(pteranodonMode()and"Pteranodon · 자동 사냥 + Hop"or(bossMenu.Visible and"Hop Set Sail Boss Multi ▴"or"Hop Set Sail Boss Multi ▾"))
+    end
+    keep(settingsButton.Activated,function()
+        options.Visible=not options.Visible
+        if options.Visible then bossMenu.Visible=false;materialMenu.Visible=false end
+        layoutUI()
+    end)
+    keep(bossButton.Activated,function()
+        if pteranodonMode()then return end
+        local menu=materialMode()and materialMenu or bossMenu
+        menu.Visible=not menu.Visible
+        if menu.Visible then options.Visible=false end
+        layoutUI()
+    end)
+    local function chip(key,text,x,y,w,area,changed)
+        local button=object("TextButton",area or options,{Text=text,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,26),Font=Enum.Font.Gotham,TextSize=12,TextColor3=Color3.fromRGB(255,255,255),BorderSizePixel=0})
+        object("UICorner",button,{CornerRadius=UDim.new(0,4)})
+        uiBindings[#uiBindings+1]={key=key,button=button,label=text}
+        keep(button.Activated,function()if ready()then if changed then changed()else toggle(key)end end end)
+    end
+    for index,option in ipairs(bossOptions)do chip(option.key,option.name,0,(index-1)*32,280,bossMenu)end
+    for index,entry in ipairs(ownMaterials)do
+        chip(entry.key,entry.name,0,(index-1)*32,272,materialList,function()controller.SetMaterial(entry.name,not config[entry.key][1])end)
+    end
+    chip("m1","M1",0,0,88)
+    chip("auto_start","시작 클릭",96,0,88)
+    chip("hop","Hop",192,0,88)
+    for i,kind in ipairs(classes)do
+        local y=32+(i-1)*40
+        chip(kind.key,({"주먹","검","열매"})[i],0,y,58)
+        for j,key in ipairs(kind.keys)do chip(kind.key.."_"..key,key,62+(j-1)*36,y,32)end
+    end
+    local dragInput,dragStart,startPosition
+    keep(title.InputBegan,function(input)
+        if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then
+            dragInput=input;dragStart=input.Position;startPosition=panel.Position
+        end
+    end)
+    keep(Input.InputChanged,function(input)
+        if dragInput and(input==dragInput or input.UserInputType==Enum.UserInputType.MouseMovement)then
+            local delta=input.Position-dragStart
+            panel.Position=UDim2.new(startPosition.X.Scale,startPosition.X.Offset+delta.X,startPosition.Y.Scale,startPosition.Y.Offset+delta.Y)
+        end
+    end)
+    keep(Input.InputEnded,function(input)if input==dragInput then dragInput=nil end end)
+end
+local function updateUI(now)
+    if not gui or not gui.Parent or now<nextUI then return end
+    nextUI=now+0.2
+    local mode=currentMode()
+    if mode~=lastMode then
+        lastMode=mode
+        if materialMode()then bossMenu.Visible=false else materialMenu.Visible=false end
+        if pteranodonMode()then bossMenu.Visible=false end
+        bossButton.Visible=ownSea==3 or materialMode()
+        holdButton.Visible=ownSea==2 and not materialMode()
+        titleLabel.Text=materialMode()and("재료 파밍 · "..tostring(ownSea).."세계")or(ownSea==2 and"Hydra Only + Chest + Hop"or"Set Sail Lite")
+        layoutUI()
+    end
+    if lastMaterialCount~=controller.SelectedMaterialCount then
+        lastMaterialCount=controller.SelectedMaterialCount
+        layoutUI()
+    end
+    local on=config.enabled[1]==true
+    local readyNow=ready()
+    local errorText=sync.state.lastError
+    local text=errorText and("설정 공유 오류: "..errorText)or controller.Status
+    if sync.state.loading then
+        local elapsed=math.max(0,math.floor(now-(sync.state.loadStartedAt or now)))
+        text=(sync.state.stage or"설정 읽는 중").." · "..tostring(sync.state.filesRead or 0).."/"..tostring(sync.state.filesTotal or 0).." · "..tostring(elapsed).."초"
+        if elapsed>=10 then text="읽기 지연 · "..text end
+    elseif antiIdle.status=="unsupported"then
+        text="유휴 방지 입력 실패 · "..text
+    end
+    if on~=lastEnabled or errorText~=lastSyncError or readyNow~=lastReady then
+        lastEnabled=on;lastSyncError=errorText;lastReady=readyNow
+        master.Text=not readyNow and"설정 공유 확인 중"or(on and"끄기 · 실행 중"or"켜기 · 중지됨")
+        master.BackgroundColor3=on and Color3.fromRGB(39,134,102)or Color3.fromRGB(65,73,88)
+    end
+    if text~=lastStatus then statusLabel.Text=text;lastStatus=text end
+    if hydra and holdButton then
+        local label=hydra.received and"수령 상태 초기화 · 현재 인스턴스"or"열매 수령 후 Y=2000에서 서버 탐색"
+        if holdButton.Text~=label then holdButton.Text=label end
+    end
+    for _,binding in ipairs(uiBindings)do
+        local active
+        if binding.mode then active=mode==binding.mode else active=config[binding.key][1]==true end
+        if binding.inverted then active=not active end
+        if binding.previous~=active then
+            binding.previous=active
+            binding.button.Text=binding.label..(active and" ✓"or"")
+            binding.button.BackgroundColor3=active and Color3.fromRGB(50,101,149)or Color3.fromRGB(47,53,65)
+        end
+    end
+end
+function controller.Stop()
+    if stopped then return end
+    stopped=true
+    if initThread and type(task.cancel)=="function"then pcall(task.cancel,initThread)end
+    if start then start.stop()end
+    antiIdle.stop()
+    if hop then hop.stop()end
+    if relay then relay.stop()end
+    if hydra then hydra.stop()end
+    disconnect(connections);disconnect(monsterLinks)
+    for folder in pairs(groups)do detachGroup(folder)end
+    releaseSession();cancelLanes()
+    sync.stop()
+    if gui then gui:Destroy()end
+    table.clear(moduleCache)
+    controller.Status="종료됨"
+end
+keep(player.CharacterRemoving,function()idle("캐릭터 대기")end)
+local uiOK,uiError=pcall(buildUI)
+if not uiOK then controller.LastUIError=tostring(uiError)end
+initThread=task.spawn(function()
+    task.wait(math.random()*0.6)
+    if stopped then return end
+    local loadOK=sync.load(config)
+    if stopped then return end
+    controller.Loaded=loadOK
+    controller.CacheReady=loadOK and writeCache()or false
+    initThread=nil
+    nextUI=0
+end)
+nextUI=0
+updateUI(os.clock())
+task.spawn(function()
+    while not stopped do
+        antiIdle.tick(os.clock())
+        local ok,message=pcall(combatTick)
+        if not ok then idle("전투 대기");controller.LastCombatError=tostring(message)end
+        updateUI(os.clock())
+        task.wait(target and enabled()and 0.1 or 0.25)
+    end
+end)
+return controller
+]========]
+local env=type(getgenv)=="function"and getgenv()or _G
+env.SetSailLiteSource=source
+local fn,message=loadstring(source,"Set Sail Lite")
+assert(fn,message)
+if type(setfenv)=="function"then setfenv(fn,getfenv())end
+return fn()
